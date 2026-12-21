@@ -979,6 +979,52 @@ fn autosave_isolation_also_applies_to_engine_autosaves_and_preference_changes() 
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// #4364: a session confined to a write root keeps its checkpoints inside it, also when the
+/// Auto-Save preferences name a custom folder elsewhere, and writes nothing into the settings
+/// folder.
+#[test]
+fn a_confined_session_keeps_its_checkpoints_inside_its_write_root() {
+    let dir = autosave_test_dir("confined");
+    let (settings, write_root, custom) = (dir.join("settings"), dir.join("write-root"), dir.join("custom"));
+    for d in [&settings, &write_root, &custom] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let mut session = Session::default();
+    session.prefs.auto_save.location = "custom".into();
+    session.prefs.auto_save.folder = custom.to_string_lossy().into_owned();
+    let mut backend = Backend::headless(session);
+    backend.confine(crate::confine::Confinement::new(&[], std::slice::from_ref(&write_root)).unwrap());
+    let mut s = McpServer::new(backend).with_autosave(&settings).unwrap();
+    // Each tool call that leaves unsaved work is checkpointed before its reply.
+    call_json(&mut s, "execute_command", json!({"command":"comp.new","params":{"name":"Confined"}}));
+    let inside = |p: &str| std::path::Path::new(p).canonicalize().unwrap().starts_with(write_root.canonicalize().unwrap());
+    let status = autosave_status(&mut s);
+    assert!(inside(status["folder"].as_str().unwrap()), "{status}");
+    assert!(inside(status["latestPath"].as_str().expect("a checkpoint")), "{status}");
+    let empty = |d: &std::path::Path| std::fs::read_dir(d).unwrap().next().is_none();
+    assert!(empty(&settings) && empty(&custom), "nothing is written outside the write root");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// CodeRabbit on #4704: an `EffectCraft Auto-Save` link in the write root that leads outside it is
+/// refused, so a confined session writes no checkpoint through it.
+#[cfg(unix)]
+#[test]
+fn a_confined_autosave_folder_linked_outside_the_write_root_is_refused() {
+    let dir = autosave_test_dir("confined-link");
+    let (settings, write_root, outside) = (dir.join("settings"), dir.join("write-root"), dir.join("outside"));
+    for d in [&settings, &write_root, &outside] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::os::unix::fs::symlink(&outside, write_root.join(effectcraft_engine::autosave::AUTOSAVE_FOLDER)).unwrap();
+    let mut backend = Backend::headless(Session::default());
+    backend.confine(crate::confine::Confinement::new(&[], std::slice::from_ref(&write_root)).unwrap());
+    let refused = McpServer::new(backend).with_autosave(&settings);
+    assert!(refused.is_err(), "the auto-save folder leads outside the write root");
+    assert!(std::fs::read_dir(&outside).unwrap().next().is_none(), "nothing is written outside the write root");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn autosave_non_utf8_path_returns_an_error_instead_of_panicking() {
@@ -1800,6 +1846,49 @@ fn automation_roots_confine_the_footage_a_project_names() {
         assert!(!shows_red(&mut s), "{how}: imported, the footage outside the roots was read");
     }
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A folder inside the read root listing links to files outside it: an imported sequence takes
+/// only the links that resolve inside the roots, so the file a link points to outside is never
+/// probed (its size and codec would end up in the imported item).
+#[test]
+fn automation_roots_leave_out_the_links_to_files_outside_when_importing_a_folder() {
+    #[cfg(unix)]
+    {
+        use crate::confine::Confinement;
+        let base = std::env::temp_dir().join(format!("ec-mcp-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (read, write, outside) = (base.join("in"), base.join("out"), base.join("elsewhere"));
+        let shots = read.join("shots");
+        for d in [&shots, &write, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let red = image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255]));
+        red.save(read.join("own-a.png")).unwrap();
+        red.save(read.join("own-b.png")).unwrap();
+        red.save(outside.join("secret.png")).unwrap();
+        for (link, target) in [("x_0001.png", read.join("own-a.png")), ("x_0002.png", read.join("own-b.png")), ("x_0003.png", outside.join("secret.png"))] {
+            std::os::unix::fs::symlink(target, shots.join(link)).unwrap();
+        }
+        let names = |s: &mut McpServer| -> Vec<String> {
+            let project = call_json(s, "get_project", json!({}));
+            project["items"].as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap().to_string()).collect()
+        };
+        let picks = [shots.to_string_lossy().into_owned(), shots.join("x_0001.png").to_string_lossy().into_owned()];
+        for pick in &picks {
+            let params = json!({"command": "file.import", "params": {"paths": [pick], "sequence": true}});
+            // Unconfined, the run takes the link to the outside file too.
+            let mut s = McpServer::new(Backend::headless(effectcraft_host::session()));
+            call_json(&mut s, "execute_command", params.clone());
+            assert_eq!(names(&mut s), ["x_[0001-0003].png"], "{pick}: unconfined");
+            // Confined, only the links that resolve inside the read root.
+            let mut s = McpServer::new(Backend::headless(effectcraft_host::session()));
+            s.backend().confine(Confinement::new(std::slice::from_ref(&read), std::slice::from_ref(&write)).unwrap());
+            call_json(&mut s, "execute_command", params);
+            assert_eq!(names(&mut s), ["x_[0001-0002].png"], "{pick}: confined");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 /// A symbolic link inside the read root, read once while it pointed inside, is checked again

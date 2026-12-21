@@ -61,7 +61,13 @@ function __err(msg) {
 // Array maths (targets of the operator rewrite).
 
 function __v(x) {
-  if (x !== null && typeof x === 'object' && x.__isProp === true) return x.value;
+  // (a layer-valued property is callable, so `typeof` says function: see `__mkProp`)
+  if (x === null) return x;
+  var t = typeof x;
+  if (t === 'object') return x.__isProp === true ? x.value : x;
+  // A group answers `__isGroup` from its prototype; reading `__isProp` on it would be a host
+  // lookup for a child of that name.
+  if (t === 'function' && x.__isGroup !== true && x.__isProp === true) return x.value;
   return x;
 }
 
@@ -205,8 +211,14 @@ function __interp(shape, args) {
     t = args[0]; tMin = args[1]; tMax = args[2]; v1 = args[3]; v2 = args[4];
   }
   t = __v(t); v1 = __v(v1); v2 = __v(v2);
+  // The times compare as numbers: property values unwrapped, and a string such as '10' read as
+  // its number, not ordered as text before the swap below.
+  tMin = Number(__v(tMin)); tMax = Number(__v(tMax));
+  // As in After Effects, the two times are a range in either order: the smaller is where value1
+  // is, and equal times give value1 throughout (#5088).
+  if (tMin > tMax) { var lo = tMax; tMax = tMin; tMin = lo; }
   var u;
-  if (tMax === tMin) u = t >= tMax ? 1 : 0;
+  if (tMax === tMin) u = 0;
   else u = (t - tMin) / (tMax - tMin);
   u = Math.max(0, Math.min(1, u));
   u = shape(u);
@@ -959,6 +971,11 @@ Prop.prototype = {
   createStyle: function () { return new __TextStyle(this.__docAt(time), 0, [], true); },
   valueOf: function () { return this.value; },
   toString: function () { return String(this.value); },
+  __call: function (k) {
+    var lv = this.value;
+    if (lv?.__isLayer) return lv(k);
+    throw new TypeError('not a callable function');
+  },
 };
 
 var __propHandler = {
@@ -973,16 +990,29 @@ var __propHandler = {
     var v = t.value;
     if (v === null || v === undefined) return undefined;
     var x = v[k];
-    // Property groups and layers are callable: hand them over as they are, not bound like methods
-    // (#809).
-    if (typeof x === 'function' && (x.__isGroup || x.__isLayer)) return x;
+    // Property groups, layers and layer-valued properties are callable: hand them over as they
+    // are, not bound like methods (#809).
+    if (typeof x === 'function' && (x.__isGroup || x.__isLayer || x.__isProp)) return x;
     return typeof x === 'function' ? x.bind(v) : x;
   },
 };
 
+// A layer-valued property (a Layer Control's Layer, a layer parameter) is callable, as a layer
+// is: it stands for its layer, so `effect("Map")("Layer")("Effects")` reaches that layer's
+// Effects, as in After Effects. Its kind decides, not its value at one time, so it stays callable
+// while it points at no layer. Any other property keeps its object target: `typeof` says object
+// and calling it is the TypeError it was.
 var __mkProp = (function (P) {
   return function (c, l, path) {
-    return new P(new Prop(c, l, path), __propHandler);
+    var p = new Prop(c, l, path);
+    if (p.__info?.[2] !== 'layer') return new P(p, __propHandler);
+    var f = (k) => f.__call(k);
+    delete f.name;
+    delete f.length;
+    Object.setPrototypeOf(f, Prop.prototype);
+    Prop.call(f, c, l, path);
+    f.__i = p.__i; // the info already read
+    return new P(f, __propHandler);
   };
 })(Proxy);
 
