@@ -879,6 +879,28 @@ fn opening_a_project_leaves_the_home_screen_whatever_its_composition_id() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn vector_conversion_reports_a_missing_source_before_editing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = EffectcraftApp::new(effectcraft_host::session());
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    app.session.execute("comp.new", json!({"name": "V", "width": 120, "height": 80})).unwrap();
+    let layers = ["ok.svg", "missing.svg"].map(|name| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, include_bytes!("../../../svg/tests/fixtures/basic-shapes.svg")).unwrap();
+        let item = app.session.execute("file.import", json!({"paths": [path]})).unwrap()["items"][0].as_u64().unwrap();
+        app.session.execute("layer.addItem", json!({"item": item})).unwrap()["layer"].as_u64().unwrap()
+    });
+    std::fs::remove_file(dir.path().join("missing.svg")).unwrap();
+    let err = invoke(&mut app, &ctx, "layer.create", json!({"op": "shapesFromVector", "layers": layers})).unwrap_err();
+    assert!(err.contains("missing.svg"), "{err}");
+    assert_eq!(app.ui.status, err);
+    let comp = app.session.active_comp().unwrap();
+    assert_eq!(comp.layers.len(), 2);
+    assert!(comp.layers.iter().all(|layer| layer.switches.video));
+}
+
 /// A successful command that reports per-item problems (`errors`) shows a compact, readable
 /// report in the status line: `file: error; …`, first three and a count, never raw JSON.
 #[test]
@@ -1121,4 +1143,28 @@ fn a_picked_project_with_losses_asks_and_the_next_waits() {
     assert_eq!(app.dialog_state.aep_losses.queue, [intro]);
     assert!(app.session.project.items.is_empty(), "nothing imported before the answer");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #5006: Window ▸ `<panel>` is checked while the panel is loaded, also as a tab behind another
+/// in its group; choosing it then brings it to the front instead of closing it.
+#[test]
+fn window_menu_checks_a_loaded_background_tab_and_brings_it_forward() {
+    let ctx = egui::Context::default();
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.show_panel(PanelKind::Project);
+    app.show_panel(PanelKind::EffectControls);
+    assert!(app.ui.dock.is_open(PanelKind::Project) && !app.ui.dock.is_visible(PanelKind::Project), "Project is a background tab");
+    let checked = |app: &EffectcraftApp, command: &str, key: &str, value: &str| {
+        menu_items(app).into_iter().find(|i| i.id == command && i.params[key] == value).and_then(|i| i.checked)
+    };
+    assert_eq!(checked(&app, "window.panel", "panel", "project"), Some(true), "a loaded background tab is checked");
+    let (id, params) = menu_choice(&app, "window.panel".into(), json!({"panel": "project"}));
+    assert_eq!(id, "window.panel", "a background tab is brought forward, not closed");
+    invoke(&mut app, &ctx, &id, params).unwrap();
+    assert!(app.ui.dock.is_visible(PanelKind::Project), "it is the front tab now");
+    // On screen, choosing it closes it, as before (#1630).
+    let (id, params) = menu_choice(&app, "window.panel".into(), json!({"panel": "project"}));
+    assert_eq!(id, "window.closePanel");
+    invoke(&mut app, &ctx, &id, params).unwrap();
+    assert_eq!(checked(&app, "window.panel", "panel", "project"), Some(false), "closed, it is unchecked");
 }
