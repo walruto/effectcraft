@@ -1025,6 +1025,11 @@ fn operand(items: &[Item], i: usize) -> Option<(Piece, usize)> {
         }
         push(&mut p, it);
         j += 1;
+        // A postfix update ends the operand. A following line may start with
+        // parentheses, an array or a template, none of which can extend `i++`.
+        if incr {
+            break;
+        }
         if member
             && let Some(n) = items.get(j)
             && (n.tok().is_some_and(|t| t.kind == Kind::Ident) || matches!(n.group(), Some("(" | "[")))

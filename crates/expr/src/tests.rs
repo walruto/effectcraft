@@ -167,6 +167,16 @@ fn last_statement_is_the_result() {
 }
 
 #[test]
+fn a_postfix_update_ends_before_a_new_call_index_or_template() {
+    let f = fx();
+    assert_close!(f.num("var i = 5; i--\n(i) + 1", 0.0), 5.0);
+    assert_close!(f.num("var i = 5; i++\n[i][0] + 1", 0.0), 7.0);
+    assert_close!(f.num("var i = 5; i--\n`2` * i", 0.0), 8.0);
+    // A binary operator on the next line still continues the expression.
+    assert_close!(f.num("var i = 5; i++\n+ i", 0.0), 11.0);
+}
+
+#[test]
 fn if_else_blocks_end_in_a_value() {
     let f = fx();
     assert_close!(f.num("if (time > 1) { 10 } else { 20 }", 2.0), 10.0);
